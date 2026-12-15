@@ -184,7 +184,10 @@ async function addProvider(): Promise<void> {
   };
   await upsertProvider(entry);
   if (apiKey) await setApiKey(id, apiKey, resolvedBaseURL);
-  console.log(c.green(`\n  Saved provider "${id}". Restart OpenCode to load its models.\n`));
+  console.log(
+    c.green(`\n  Saved provider "${id}". Restart OpenCode to load its models.\n`) +
+      c.dim(`  (The key migrates into OpenCode's credential store on the next OpenCode start.)\n`),
+  );
 }
 
 async function editProvider(id: string): Promise<void> {
@@ -216,7 +219,10 @@ async function editProvider(id: string): Promise<void> {
 
   const baseURL = normalizeBaseURL(String(rawURL));
   await upsertProvider({ ...existing, name: String(name).trim() || existing.name, baseURL });
-  if (newKey) await setApiKey(id, String(newKey), baseURL);
+  if (newKey) {
+    await setApiKey(id, String(newKey), baseURL);
+    console.log(c.dim(`  (The new key migrates into OpenCode's credentials on the next OpenCode start.)\n`));
+  }
   console.log(c.green(`\n  Updated provider "${id}".\n`));
 }
 

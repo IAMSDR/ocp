@@ -72,11 +72,54 @@ function fakeCtx() {
     synthetic: vi.fn(async () => ({})),
     prompt: vi.fn(async () => ({})),
   };
+  const integrationUpdates: Array<{ id: string; name: string }> = [];
+  const integrationMethods: Array<{ integrationID: string; method: unknown }> = [];
+  const integrationEditor = {
+    list: () => integrationUpdates,
+    get: (id: string) => integrationUpdates.find((r) => r.id === id),
+    update: (id: string, fn: (ref: { name: string }) => void) => {
+      const ref = { id, name: "" };
+      fn(ref);
+      integrationUpdates.push(ref);
+    },
+    remove: () => {},
+    method: {
+      list: () => integrationMethods,
+      update: (input: { integrationID: string; method: unknown }) => {
+        integrationMethods.push(input);
+      },
+      remove: () => {},
+    },
+  };
+  const integration = {
+    transform: vi.fn(async (cb: (e: typeof integrationEditor) => void) => {
+      cb(integrationEditor);
+      return { dispose: async () => {} };
+    }),
+    reload: vi.fn(async () => {}),
+    connect: { key: vi.fn(async () => {}) },
+    connection: {
+      active: vi.fn(async () => undefined),
+      resolve: vi.fn(async () => undefined),
+    },
+  };
   const replayProviders = () => {
     added.length = 0;
     providerCallback?.(editor);
   };
-  return { ctx: { provider, command, model, session, options: {} } as never, added, provider, commands, command, model, session, replayProviders };
+  return {
+    ctx: { provider, command, model, session, integration, options: {} } as never,
+    added,
+    provider,
+    commands,
+    command,
+    model,
+    session,
+    integration,
+    integrationUpdates,
+    integrationMethods,
+    replayProviders,
+  };
 }
 
 function stubFetch(payload: unknown) {
@@ -312,6 +355,123 @@ describe("OcpPlugin V2", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     second.replayProviders();
     expect(second.added[0]!.models.map((m) => m.id)).toEqual(["m1", "m2"]);
+  });
+
+  it("registers an integration with key and env methods per provider", async () => {
+    await seed({
+      demo: { id: "demo", name: "Demo", baseURL: "http://demo/v1", enabled: true },
+    });
+    vi.stubGlobal("fetch", stubFetch({ data: [{ id: "m1" }] }));
+    const { default: plugin } = await loadPlugin();
+    const fake = fakeCtx();
+    await plugin.setup(fake.ctx);
+
+    expect(fake.integration.transform).toHaveBeenCalledTimes(1);
+    expect(fake.integrationUpdates).toEqual([{ id: "demo", name: "Demo" }]);
+    expect(fake.integrationMethods).toEqual([
+      { integrationID: "demo", method: { type: "key", label: "API key" } },
+      {
+        integrationID: "demo",
+        method: { type: "env", names: ["OCP_DEMO_API_KEY", "OPENCODE_DEMO_API_KEY", "OPENCODE_DEMO__API_KEY"] },
+      },
+    ]);
+    expect(fake.integration.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("links the provider record to its integration", async () => {
+    await seed({
+      demo: { id: "demo", name: "Demo", baseURL: "http://demo/v1", enabled: true },
+    });
+    vi.stubGlobal("fetch", stubFetch({ data: [{ id: "m1" }] }));
+    const { default: plugin } = await loadPlugin();
+    const { ctx, added } = fakeCtx();
+    await plugin.setup(ctx);
+    expect(added[0]!.info.integrationID).toBe("demo");
+  });
+
+  it("migrates a legacy auth.json key into a core credential", async () => {
+    await seed({
+      demo: { id: "demo", name: "Demo", baseURL: "http://demo/v1", enabled: true },
+    });
+    const dir = path.join(process.env.OCP_DATA_DIR!, "");
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, "auth.json"), JSON.stringify({ demo: { type: "api", key: "sk-legacy" } }));
+    vi.stubGlobal("fetch", stubFetch({ data: [{ id: "m1" }] }));
+    const { default: plugin } = await loadPlugin();
+    const { ctx, added, integration } = fakeCtx();
+    await plugin.setup(ctx);
+    expect(integration.connect.key).toHaveBeenCalledTimes(1);
+    expect(integration.connect.key).toHaveBeenCalledWith({ integrationID: "demo", key: "sk-legacy" });
+    expect((added[0]!.info.settings as { apiKey: string }).apiKey).toBe("sk-legacy");
+  });
+
+  it("does not re-migrate when the active connection already holds the legacy key", async () => {
+    await seed({
+      demo: { id: "demo", name: "Demo", baseURL: "http://demo/v1", enabled: true },
+    });
+    const dir = path.join(process.env.OCP_DATA_DIR!, "");
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, "auth.json"), JSON.stringify({ demo: { type: "api", key: "sk-same" } }));
+    vi.stubGlobal("fetch", stubFetch({ data: [{ id: "m1" }] }));
+    const { default: plugin } = await loadPlugin();
+    const fake = fakeCtx();
+    fake.integration.connection.active.mockResolvedValueOnce({ id: "conn", integrationID: "demo" } as never);
+    fake.integration.connection.resolve.mockResolvedValueOnce({ type: "key", key: "sk-same" } as never);
+    await plugin.setup(fake.ctx);
+    expect(fake.integration.connect.key).not.toHaveBeenCalled();
+  });
+
+  it("re-migrates when the legacy key changed (rotation via ocp-setup)", async () => {
+    await seed({
+      demo: { id: "demo", name: "Demo", baseURL: "http://demo/v1", enabled: true },
+    });
+    const dir = path.join(process.env.OCP_DATA_DIR!, "");
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, "auth.json"), JSON.stringify({ demo: { type: "api", key: "sk-new" } }));
+    vi.stubGlobal("fetch", stubFetch({ data: [{ id: "m1" }] }));
+    const { default: plugin } = await loadPlugin();
+    const fake = fakeCtx();
+    fake.integration.connection.active.mockResolvedValueOnce({ id: "conn", integrationID: "demo" } as never);
+    fake.integration.connection.resolve.mockResolvedValueOnce({ type: "key", key: "sk-old" } as never);
+    await plugin.setup(fake.ctx);
+    expect(fake.integration.connect.key).toHaveBeenCalledWith({ integrationID: "demo", key: "sk-new" });
+  });
+
+  it("prefers the active connection key over env keys", async () => {
+    await seed({
+      demo: { id: "demo", name: "Demo", baseURL: "http://demo/v1", enabled: true },
+    });
+    process.env.OCP_DEMO_API_KEY = "sk-env";
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: "m1" }] }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchImpl);
+    const { default: plugin } = await loadPlugin();
+    const fake = fakeCtx();
+    fake.integration.connection.active.mockResolvedValueOnce({ id: "conn", integrationID: "demo" } as never);
+    fake.integration.connection.resolve.mockResolvedValueOnce({ type: "key", key: "sk-conn" } as never);
+    try {
+      await plugin.setup(fake.ctx);
+    } finally {
+      delete process.env.OCP_DEMO_API_KEY;
+    }
+    const authHeader = String((fetchImpl.mock.calls[0]?.[1]?.headers as Record<string, string> | undefined)?.Authorization);
+    expect(authHeader).toBe("Bearer sk-conn");
+  });
+
+  it("falls back to an env var when no connection or legacy key exists", async () => {
+    await seed({
+      demo: { id: "demo", name: "Demo", baseURL: "http://demo/v1", enabled: true },
+    });
+    process.env.OCP_DEMO_API_KEY = "sk-env";
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: "m1" }] }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchImpl);
+    const { default: plugin } = await loadPlugin();
+    try {
+      await plugin.setup(fakeCtx().ctx);
+    } finally {
+      delete process.env.OCP_DEMO_API_KEY;
+    }
+    const authHeader = String((fetchImpl.mock.calls[0]?.[1]?.headers as Record<string, string> | undefined)?.Authorization);
+    expect(authHeader).toBe("Bearer sk-env");
   });
 
   it("falls back to stale cache when upstream is unreachable on startup", async () => {

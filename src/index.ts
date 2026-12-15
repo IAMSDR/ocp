@@ -1,4 +1,4 @@
-import { Model, Plugin, Provider } from "@opencode/plugin";
+import { Model, Plugin, Provider, type Credential, type Integration } from "@opencode/plugin";
 import {
   emptyModelsCache,
   getCachedEntry,
@@ -9,6 +9,7 @@ import {
   type ModelsCache,
 } from "./cache.js";
 import { readAuthJson, readApiKey } from "./config/auth.js";
+import { envVarNamesForProvider, readEnvApiKey } from "./credentials.js";
 import { readRegistry, type ProviderEntry } from "./config/registry.js";
 import { fetchModels, stripTrailingSlashes, type RawModel } from "./fetch/models.js";
 import { filterModels } from "./map/filters.js";
@@ -21,6 +22,91 @@ interface LoadedProvider {
   apiKey?: string;
   baseURL: string;
   models: RawModel[];
+}
+
+type PluginContext = Plugin.Context;
+type IntegrationDomain = Plugin.Context["integration"];
+
+/**
+ * Register one integration per registry provider, with key and env auth
+ * methods, so that OpenCode V2 resolves credentials for the provider through
+ * its credential store (or env) instead of failing with
+ * "API key required for remote API access".
+ */
+export async function registerIntegrations(
+  ctx: Partial<PluginContext>,
+  registry: Awaited<ReturnType<typeof readRegistry>>,
+  logger: Logger,
+): Promise<void> {
+  const integration = ctx.integration;
+  if (!integration) return;
+  const entries = Object.values(registry.providers);
+  if (entries.length === 0) return;
+  try {
+    await integration.transform((editor) => {
+      for (const entry of entries) {
+        editor.update(entry.id, (ref) => {
+          ref.name = entry.name;
+        });
+        editor.method.update({
+          integrationID: entry.id,
+          method: { type: "key", label: "API key" },
+        });
+        editor.method.update({
+          integrationID: entry.id,
+          method: { type: "env", names: envVarNamesForProvider(entry.id) },
+        });
+      }
+    });
+  } catch (err) {
+    logger.warn(`failed to register integrations: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * Resolve the API key for one provider the same way OpenCode core does at
+ * request time: active integration connection > env method > legacy raw
+ * `auth.json` entry. A legacy key that differs from the active connection is
+ * migrated into the core credential store with `connect.key` so the next
+ * OpenCode start (and any later key rotation via `ocp-setup`) is picked up.
+ */
+export async function resolveProviderKey(
+  integration: IntegrationDomain | undefined,
+  entry: ProviderEntry,
+  auth: Awaited<ReturnType<typeof readAuthJson>>,
+  logger: Logger,
+): Promise<string | undefined> {
+  const ref = entry.apiKeyRef ?? entry.id;
+  const legacy = readApiKey(auth, ref);
+  const envKey = readEnvApiKey(entry.id);
+  let connectionKey: string | undefined;
+  if (integration) {
+    try {
+      const connection = await integration.connection.active(entry.id);
+      if (connection) {
+        const cred: Credential.Value | undefined = await integration.connection.resolve(connection);
+        if (cred?.type === "key" && cred.key.length > 0) {
+          connectionKey = cred.key;
+        }
+      }
+    } catch (err) {
+      logger.warn(
+        `failed to resolve credential for "${entry.id}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (legacy && legacy !== connectionKey) {
+      try {
+        await integration.connect.key({ integrationID: entry.id, key: legacy });
+        connectionKey = legacy;
+        logger.info(`migrated API key for "${entry.id}" into OpenCode credentials`, {});
+      } catch (err) {
+        logger.warn(
+          `failed to migrate API key for "${entry.id}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+  return connectionKey ?? envKey ?? legacy;
 }
 
 interface LoadProviderOptions {
@@ -73,7 +159,7 @@ async function loadProvider(
 async function loadAll(
   registry: Awaited<ReturnType<typeof readRegistry>>,
   logger: Logger,
-  opts: { forceRefresh?: boolean } = {},
+  opts: { forceRefresh?: boolean; ctx?: Partial<PluginContext> } = {},
 ): Promise<LoadedProvider[]> {
   const auth = await readAuthJson();
   const enabled = Object.values(registry.providers).filter((p) => p.enabled);
@@ -82,9 +168,11 @@ async function loadAll(
   const ttlMs = resolveCacheTtlMs();
 
   const results = await Promise.all(
-    enabled.map((entry) => {
-      const ref = entry.apiKeyRef ?? entry.id;
-      const apiKey = readApiKey(auth, ref);
+    enabled.map(async (entry) => {
+      const apiKey = await resolveProviderKey(opts.ctx?.integration, entry, auth, logger);
+      if (entry.apiKeyRequired && !apiKey) {
+        logger.warn(`provider "${entry.id}" requires an API key but none was found`, {});
+      }
       return loadProvider(entry, apiKey, logger, {
         forceRefresh: opts.forceRefresh,
         cache,
@@ -137,6 +225,7 @@ function applyLoadedProvider(
     name: provider.entry.name,
     activation: "enabled",
     package: OPENAI_COMPATIBLE_PACKAGE_V2,
+    integrationID: provider.entry.id as Integration.ID,
     settings: {
       baseURL: provider.baseURL,
       apiKey: provider.apiKey || "not-needed",
@@ -153,11 +242,27 @@ export default Plugin.define({
     const logger: Logger = defaultLogger;
     const source = { loaded: [] as LoadedProvider[] };
 
+    let registry: Awaited<ReturnType<typeof readRegistry>> | undefined;
     try {
-      const registry = await readRegistry();
-      source.loaded = await loadAll(registry, logger);
+      registry = await readRegistry();
     } catch (err) {
       logger.error(`failed to read provider registry: ${err instanceof Error ? err.message : err}`);
+    }
+
+    if (registry) {
+      // Integrations must exist before any credential is migrated or a
+      // provider is handed to core for chat requests.
+      await registerIntegrations(ctx, registry, logger);
+      try {
+        source.loaded = await loadAll(registry, logger, { ctx });
+      } catch (err) {
+        logger.error(`failed to load providers: ${err instanceof Error ? err.message : err}`);
+      }
+      try {
+        await ctx.integration?.reload();
+      } catch {
+        // Registration already applied through the transform.
+      }
     }
 
     if (source.loaded.length === 0) {
@@ -180,7 +285,13 @@ export default Plugin.define({
         execute: async ({ sessionID }) => {
           try {
             const registry = await readRegistry();
-            const fresh = await loadAll(registry, logger, { forceRefresh: true });
+            await registerIntegrations(ctx, registry, logger);
+            try {
+              await ctx.integration?.reload();
+            } catch {
+              // Registration already applied through the transform.
+            }
+            const fresh = await loadAll(registry, logger, { forceRefresh: true, ctx });
             source.loaded = fresh;
             await ctx.provider.reload();
             try {

@@ -13,8 +13,11 @@ an interactive setup script.
 - Provides `/ocp-reload` to re-fetch models without restarting OpenCode.
 - Registers every enabled provider through `ctx.provider.transform`.
 - Preserves all enabled providers; it is not limited to a single provider.
-- Keeps API keys in OpenCode's `auth.json` and provider metadata in a separate
-  registry file.
+- Stores credentials as OpenCode V2 **integrations** (manageable via
+  `/connect`, `opencode auth login <id>`, or environment variables) and
+  provider metadata in a separate registry file. Keys previously written to
+  `auth.json` by `ocp-setup` are migrated into the credential store on the
+  next OpenCode start.
 - Maps context/output limits, modalities, tool support, reasoning metadata, and
   per-million-token pricing where the upstream endpoint exposes them.
 - Supports per-provider enable/disable and include/exclude model filters.
@@ -92,12 +95,36 @@ to be running.
 After changing providers, run `/ocp-reload` inside OpenCode to re-fetch
 `/v1/models` and reload providers without restarting. A full restart also works.
 
+## Credentials
+
+OpenCode V2 resolves a provider's credential through its **integration** for
+that provider ID. The plugin registers one integration per registry provider
+with two methods:
+
+| Method | How to provide the key |
+| --- | --- |
+| Saved key | `/connect`, `opencode auth login <id>`, or a key typed into the TUI — stored in OpenCode's credential store |
+| Env var | `OCP_<ID>_API_KEY` (also `OPENCODE_<ID>_API_KEY` / `OPENCODE_<ID>__API_KEY`), where `<ID>` is the upper-cased provider ID with non-alphanumerics replaced by `_` (e.g. provider `demo` → `OCP_DEMO_API_KEY`) |
+
+Resolution order mirrors core: active connection, then env var. When neither
+exists, chat requests fail with `API key required for remote API access` —
+connect the provider (or set its env var) and retry.
+
+Keys saved with `ocp-setup` are first written to the legacy raw entry in
+`~/.local/share/opencode/auth.json` (mode `600`); the plugin migrates them
+into the credential store on the next OpenCode start and re-migrates whenever
+the file's key changes (e.g. after rotating a key with **Edit provider**).
+`/ocp-reload` performs the same check without restarting OpenCode. For
+keyless local endpoints, store any placeholder value (e.g. `not-needed`) via
+`/connect` or the env var.
+
 ## Storage
 
 | Data | Path | Notes |
 | --- | --- | --- |
 | Provider registry | `~/.config/opencode/ocp-providers.json` | IDs, names, URLs, state, headers, and filters |
-| API keys | `~/.local/share/opencode/auth.json` | Existing entries are preserved |
+| Legacy keys | `~/.local/share/opencode/auth.json` | Written by `ocp-setup`, migrated into the core credential store at plugin setup |
+| Credential store | OpenCode's own store (DB) | Saved connections written by `/connect` or plugin migration |
 
 Both files are written with mode `600`. The paths respect `OCP_CONFIG_DIR` and
 `OPENCODE_DATA_DIR` / `OCP_DATA_DIR` environment overrides.
@@ -135,12 +162,16 @@ Both files are written with mode `600`. The paths respect `OCP_CONFIG_DIR` and
 
 At plugin setup OpenCode:
 
-1. Reads `ocp-providers.json` and the API keys from `auth.json`.
-2. Fetches `/v1/models` for each enabled provider. Versioned base URLs are used
+1. Reads `ocp-providers.json`.
+2. Registers one integration per provider with key and env methods.
+3. Resolves each provider's key (active connection > env var > legacy
+   `auth.json`, which is then migrated into the credential store).
+4. Fetches `/v1/models` for each enabled provider. Versioned base URLs are used
    as supplied; bare hosts also try `/v1/models` and `/models`.
-3. Applies model filters and removes duplicate model IDs.
-4. Maps each model to OpenCode V2's `Model.Info` shape.
-5. Registers the provider with `ctx.provider.transform()` using
+5. Applies model filters and removes duplicate model IDs.
+6. Maps each model to OpenCode V2's `Model.Info` shape.
+7. Registers the provider with `ctx.provider.transform()` (linked to its
+   integration via `integrationID`) using
    `@opencode/ai/providers/openai-compatible`.
 6. Soft-fails an unreachable provider: it is logged and skipped without breaking
    OpenCode startup.

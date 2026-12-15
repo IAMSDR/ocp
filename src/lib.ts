@@ -7,6 +7,7 @@
  */
 export * from "./config/registry.js";
 export * from "./config/auth.js";
+export * from "./credentials.js";
 export * from "./fetch/models.js";
 export * from "./map/model.js";
 export * from "./map/capabilities.js";
